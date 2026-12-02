@@ -4,6 +4,13 @@ import { config } from '../config.js';
 const JOB_KEY_PREFIX = 'rag:job:';
 const LAST_INDEX_KEY = 'rag:meta:last_index';
 const ACTIVE_JOB_KEY = 'rag:meta:active_job';
+const INDEX_LOCK_KEY = 'rag:lock:indexing';
+const INDEX_LOCK_TTL_SECONDS = 180;
+const RELEASE_INDEX_LOCK_LUA = [
+    "if redis.call('get', KEYS[1]) == ARGV[1]",
+    "then return redis.call('del', KEYS[1])",
+    'else return 0 end',
+].join(' ');
 const JOB_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_MEMORY_JOBS = 100;
 const ACTIVE_STATUSES = new Set(['QUEUED', 'PROCESSING']);
@@ -11,6 +18,7 @@ const ACTIVE_STATUSES = new Set(['QUEUED', 'PROCESSING']);
 const memoryJobs = new Map();
 let memoryLastIndexMeta = null;
 let memoryActiveJobId = null;
+let memoryIndexingLockJobId = null;
 let redisClient = null;
 
 function getRedisClient() {
@@ -233,6 +241,56 @@ export async function getActiveJob(verifyInQueue = null) {
     }
 
     return job;
+}
+
+export async function tryAcquireIndexingLock(jobId) {
+    const lockOwner = String(jobId);
+    if (memoryIndexingLockJobId !== null) {
+        return { acquired: false, activeJobId: memoryIndexingLockJobId };
+    }
+
+    // Занимаем локальный флаг синхронно до любого await, чтобы исключить гонку в текущем процессе
+    memoryIndexingLockJobId = lockOwner;
+
+    try {
+        const result = await getRedisClient().set(
+            INDEX_LOCK_KEY,
+            lockOwner,
+            'EX',
+            INDEX_LOCK_TTL_SECONDS,
+            'NX'
+        );
+        if (result === 'OK') {
+            return { acquired: true, activeJobId: lockOwner };
+        }
+
+        const holderId = await getRedisClient().get(INDEX_LOCK_KEY).catch(() => null);
+        if (memoryIndexingLockJobId === lockOwner) {
+            memoryIndexingLockJobId = null;
+        }
+        return { acquired: false, activeJobId: holderId || null };
+    } catch (err) {
+        console.warn('[RagJobStore] Не удалось захватить блокировку в Redis, используется локальная блокировка:', err?.message || err);
+        return { acquired: true, activeJobId: lockOwner };
+    }
+}
+
+export async function releaseIndexingLock(jobId) {
+    const lockOwner = String(jobId);
+    if (memoryIndexingLockJobId === lockOwner) {
+        memoryIndexingLockJobId = null;
+    }
+
+    try {
+        await getRedisClient().eval(
+            RELEASE_INDEX_LOCK_LUA,
+            1,
+            INDEX_LOCK_KEY,
+            lockOwner
+        );
+    } catch (err) {
+        console.warn('[RagJobStore] Не удалось освободить блокировку в Redis:', err?.message || err);
+    }
 }
 
 export async function closeJobStore() {

@@ -171,17 +171,8 @@ export function extractAllowedIdsFromText(text, allowedIdsMap) {
         }
     };
 
-    const explicitIdRe = /(?:\[\s*id\s*:?\s*|\bid\s*:?\s*|#)([A-Za-z0-9_-]+)\s*]?/gi;
+    const explicitIdRe = /(?:[([]?\s*\bid\s*:?\s*|(?<![\p{L}\p{N}_])сообщени[еия]\s*(?:[№#]|\bid\s*:?)?\s*|[№#]\s*)([A-Za-z0-9_-]+)/giu;
     for (const match of text.matchAll(explicitIdRe)) {
-        addIfAllowed(match[1]);
-    }
-
-    if (extracted.length > 0) {
-        return extracted;
-    }
-
-    const tokenRe = /\b([A-Za-z0-9_-]+)\b/g;
-    for (const match of text.matchAll(tokenRe)) {
         addIfAllowed(match[1]);
     }
 

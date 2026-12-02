@@ -6,7 +6,13 @@ import { config } from '../config.js';
 import { readJsonBody, sendJson } from '../http/httpUtils.js';
 import { authenticateRequest } from '../security/jwtVerifier.js';
 import { getCollectionStats } from './qdrantClient.js';
-import { getActiveJob, getJob, getLastIndexMeta } from './ragJobStore.js';
+import {
+    getActiveJob,
+    getJob,
+    getLastIndexMeta,
+    releaseIndexingLock,
+    tryAcquireIndexingLock,
+} from './ragJobStore.js';
 import { enqueueIndexingJob, ragIndexQueue } from './ragQueue.js';
 import { answerQuestion } from './ragService.js';
 
@@ -208,12 +214,19 @@ async function handleRagIndex(req, res, user) {
         });
     }
 
-    await fs.promises.mkdir(config.rag.uploadDir, { recursive: true });
     const jobId = crypto.randomUUID();
-    const tempFilePath = path.join(config.rag.uploadDir, `${jobId}.json`);
+    const lock = await tryAcquireIndexingLock(jobId);
+    if (!lock.acquired) {
+        return sendJson(res, 409, {
+            error: 'Индексация уже запускается или выполняется другим запросом. Попробуйте позже.',
+            activeJobId: lock.activeJobId ?? null,
+        });
+    }
 
+    const tempFilePath = path.join(config.rag.uploadDir, `${jobId}.json`);
     let queued;
     try {
+        await fs.promises.mkdir(config.rag.uploadDir, { recursive: true });
         const { originalFileName, recreateCollection } = await parseMultipartUpload(req, tempFilePath);
         await validateTelegramJsonFile(tempFilePath);
 
@@ -234,6 +247,8 @@ async function handleRagIndex(req, res, user) {
         }
         console.error('[RagHandler] Ошибка постановки задачи индексации:', err);
         return sendJson(res, 500, { error: 'Не удалось поставить файл в очередь индексации' });
+    } finally {
+        await releaseIndexingLock(jobId);
     }
 
     return sendJson(res, 202, queued);
