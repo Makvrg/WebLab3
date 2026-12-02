@@ -15,7 +15,7 @@ import { CommonModule, DatePipe, isPlatformBrowser } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { interval, of } from 'rxjs';
-import { catchError, filter, finalize, switchMap } from 'rxjs/operators';
+import { catchError, filter, finalize, switchMap, tap } from 'rxjs/operators';
 import {
   RagAnswerStatus,
   RagIndexStartResponse,
@@ -31,7 +31,20 @@ import { getErrorMessage } from '../../utils/error.util';
 const MAX_JSON_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_QUESTION_LENGTH = 1000;
 const FALLBACK_POLL_INTERVAL_MS = 3_000;
+const MAX_BUFFERED_JOB_EVENTS = 20;
+const HTTP_CONFLICT = 409;
 const RAG_STATS_STATE_KEY = makeStateKey<RagStatsResponse>('RAG_STATS_INITIAL');
+
+const STAGE_PROGRESS_RANK: Record<RagJobStage, number> = {
+  QUEUED: 0,
+  PARSING: 1,
+  CLEANING: 2,
+  CHUNKING: 3,
+  EMBEDDING: 4,
+  UPSERTING: 5,
+  COMPLETED: 6,
+  FAILED: 6,
+};
 
 const STAGE_LABELS: Record<RagJobStage, string> = {
   QUEUED: 'В очереди',
@@ -86,6 +99,10 @@ export default class RagPage implements OnInit {
   readonly uploadError: WritableSignal<string | null> = signal<string | null>(null);
 
   readonly currentJob: WritableSignal<RagProgressEvent | null> = signal<RagProgressEvent | null>(null);
+  private readonly bufferedEventsByJobId: Map<string, RagProgressEvent> = new Map<
+    string,
+    RagProgressEvent
+  >();
 
   // Состояние вопросов к RAG
   readonly questionText: WritableSignal<string> = signal<string>('');
@@ -191,9 +208,15 @@ export default class RagPage implements OnInit {
     // Подписка на WebRTC-события прогресса индексации
     this.webRtcService.ragProgress$
       .pipe(
+        tap((event: RagProgressEvent) => {
+          this.rememberBufferedEvent(event);
+        }),
         filter((event: RagProgressEvent) => {
           const activeId = this.currentJob()?.jobId;
-          return !activeId || event.jobId === activeId;
+          if (activeId) {
+            return event.jobId === activeId;
+          }
+          return !this.isUploading();
         }),
         takeUntilDestroyed(this.destroyRef)
       )
@@ -298,6 +321,7 @@ export default class RagPage implements OnInit {
     }
 
     this.uploadError.set(null);
+    this.currentJob.set(null);
     this.isUploading.set(true);
 
     this.ragService
@@ -308,6 +332,12 @@ export default class RagPage implements OnInit {
       )
       .subscribe({
         next: (response: RagIndexStartResponse) => {
+          const buffered = this.bufferedEventsByJobId.get(response.jobId);
+          if (buffered) {
+            this.applyJobProgress(buffered);
+            return;
+          }
+
           this.currentJob.set({
             type: 'RAG_PROGRESS',
             userId: null,
@@ -320,9 +350,13 @@ export default class RagPage implements OnInit {
             stats: null,
             error: null,
           });
+          this.syncJobStatus(response.jobId);
         },
         error: (err: unknown) => {
           this.uploadError.set(this.extractHttpError(err, 'Не удалось запустить индексацию.'));
+          if (err instanceof HttpErrorResponse && err.status === HTTP_CONFLICT) {
+            this.refreshStats();
+          }
         },
       });
   }
@@ -438,12 +472,81 @@ export default class RagPage implements OnInit {
   }
 
   private applyJobProgress(event: RagProgressEvent): void {
-    const prevStatus = this.currentJob()?.status;
+    const current = this.currentJob();
+    if (current && current.jobId === event.jobId && !this.isNewerOrEqualEvent(event, current)) {
+      return;
+    }
+
+    const prevStatus = current?.jobId === event.jobId ? current.status : undefined;
     this.currentJob.set(event);
 
     if (event.status === 'COMPLETED' && prevStatus !== 'COMPLETED') {
       this.refreshStats();
     }
+  }
+
+  private syncJobStatus(jobId: string): void {
+    this.ragService
+      .getJobStatus(jobId)
+      .pipe(
+        catchError(() => of(null)),
+        takeUntilDestroyed(this.destroyRef)
+      )
+      .subscribe((job: RagProgressEvent | null) => {
+        if (!job) {
+          return;
+        }
+        this.rememberBufferedEvent(job);
+        const current = this.currentJob();
+        if (!current || current.jobId === job.jobId) {
+          this.applyJobProgress(job);
+        }
+      });
+  }
+
+  private rememberBufferedEvent(event: RagProgressEvent): void {
+    if (!event?.jobId) {
+      return;
+    }
+    const existing = this.bufferedEventsByJobId.get(event.jobId) ?? null;
+    if (!this.isNewerOrEqualEvent(event, existing)) {
+      return;
+    }
+    if (this.bufferedEventsByJobId.has(event.jobId)) {
+      this.bufferedEventsByJobId.delete(event.jobId);
+    }
+    this.bufferedEventsByJobId.set(event.jobId, event);
+
+    while (this.bufferedEventsByJobId.size > MAX_BUFFERED_JOB_EVENTS) {
+      const oldestKey = this.bufferedEventsByJobId.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.bufferedEventsByJobId.delete(oldestKey);
+      } else {
+        break;
+      }
+    }
+  }
+
+  private isNewerOrEqualEvent(
+    candidate: RagProgressEvent,
+    current: RagProgressEvent | null
+  ): boolean {
+    if (!current || current.jobId !== candidate.jobId) {
+      return true;
+    }
+    if (current.status === 'COMPLETED' || current.status === 'FAILED') {
+      return candidate.status === current.status;
+    }
+    if (candidate.status === 'COMPLETED' || candidate.status === 'FAILED') {
+      return true;
+    }
+
+    const candidateRank = STAGE_PROGRESS_RANK[candidate.stage] ?? 0;
+    const currentRank = STAGE_PROGRESS_RANK[current.stage] ?? 0;
+    if (candidateRank !== currentRank) {
+      return candidateRank > currentRank;
+    }
+    return candidate.processedChunks >= current.processedChunks;
   }
 
   private applySelectedFile(file: File | null): void {
@@ -452,10 +555,19 @@ export default class RagPage implements OnInit {
     }
 
     const isJsonName = file.name.toLowerCase().endsWith('.json');
-    const isJsonMime = file.type === '' || file.type === 'application/json' || file.type === 'text/json';
-
-    if (!isJsonName && !isJsonMime) {
+    if (!isJsonName) {
       this.uploadError.set('Допускаются только JSON-файлы выгрузки Telegram (.json).');
+      return;
+    }
+
+    const isForeignMime =
+      file.type !== '' &&
+      file.type !== 'application/json' &&
+      file.type !== 'text/json' &&
+      file.type !== 'text/plain';
+
+    if (isForeignMime) {
+      this.uploadError.set('Выбранный файл имеет неподдерживаемый MIME-тип. Выберите JSON-файл (.json).');
       return;
     }
 

@@ -334,7 +334,7 @@
           <div class="sources-section">
             <h4>Сообщения-источники ({{ result.sources.length }})</h4>
             <div class="sources-list">
-              @for (src of result.sources; track src.messageId) {
+              @for (src of result.sources; track $index) {
                 <article class="source-card">
                   <div class="source-meta">
                     <span class="source-author">{{ src.author }}</span>

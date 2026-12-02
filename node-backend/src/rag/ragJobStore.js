@@ -134,11 +134,16 @@ export async function updateJob(jobId, patch) {
     if (ACTIVE_STATUSES.has(updated.status)) {
         memoryActiveJobId = id;
         tasks.push(safeRedisSet(ACTIVE_JOB_KEY, { jobId: id }));
-    } else if (memoryActiveJobId === id || updated.status === 'COMPLETED' || updated.status === 'FAILED') {
+    } else if (updated.status === 'COMPLETED' || updated.status === 'FAILED') {
         if (memoryActiveJobId === id) {
             memoryActiveJobId = null;
+            tasks.push(safeRedisDelete(ACTIVE_JOB_KEY));
+        } else if (memoryActiveJobId === null) {
+            const storedActive = await safeRedisGetJson(ACTIVE_JOB_KEY);
+            if (storedActive?.jobId === id) {
+                tasks.push(safeRedisDelete(ACTIVE_JOB_KEY));
+            }
         }
-        tasks.push(safeRedisDelete(ACTIVE_JOB_KEY));
     }
 
     if (updated.status === 'COMPLETED' && updated.stats) {
@@ -190,7 +195,7 @@ export async function getLastIndexMeta() {
     return null;
 }
 
-export async function getActiveJob() {
+export async function getActiveJob(verifyInQueue = null) {
     let activeId = memoryActiveJobId;
     if (!activeId) {
         const stored = await safeRedisGetJson(ACTIVE_JOB_KEY);
@@ -204,8 +209,27 @@ export async function getActiveJob() {
     if (!job || !ACTIVE_STATUSES.has(job.status)) {
         if (memoryActiveJobId === activeId) {
             memoryActiveJobId = null;
+            await safeRedisDelete(ACTIVE_JOB_KEY);
+        } else if (memoryActiveJobId === null) {
+            const stored = await safeRedisGetJson(ACTIVE_JOB_KEY);
+            if (stored?.jobId === activeId) {
+                await safeRedisDelete(ACTIVE_JOB_KEY);
+            }
         }
         return null;
+    }
+
+    if (typeof verifyInQueue === 'function') {
+        const stillActive = await verifyInQueue(job.jobId);
+        if (stillActive === false) {
+            await updateJob(job.jobId, {
+                status: 'FAILED',
+                stage: 'FAILED',
+                message: 'Задача индексации прервана перезапуском сервера',
+                error: 'Индексация была прервана (воркер перезапущен или не найден в очереди)',
+            });
+            return null;
+        }
     }
 
     return job;

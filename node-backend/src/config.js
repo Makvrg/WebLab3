@@ -52,6 +52,19 @@ function normalizeUrl(value, fallback = '') {
     return raw.replace(/\/+$/, '');
 }
 
+function readEnvThreshold(name, fallback) {
+    const raw = process.env[name];
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+        return fallback;
+    }
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0 && parsed < 1) {
+        return parsed;
+    }
+    console.warn(`[Config] ${name} должен быть числом в интервале (0, 1), используется ${fallback}`);
+    return fallback;
+}
+
 export const config = {
     port: Number(process.env.PORT),
     javaBackendUrl: process.env.JAVA_BACKEND_URL,
@@ -72,5 +85,6 @@ export const config = {
         llmApiKey: readEnvString('LLM_API_KEY'),
         llmModel: readEnvString('LLM_MODEL'),
         uploadDir: readEnvString('RAG_UPLOAD_DIR', '/app/data/uploads'),
+        searchScoreThreshold: readEnvThreshold('RAG_SCORE_THRESHOLD', 0.32),
     },
 };

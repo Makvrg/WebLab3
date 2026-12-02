@@ -12,6 +12,21 @@ import { answerQuestion } from './ragService.js';
 
 const ADMIN_ROLE = 'ADMIN';
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const BULL_ACTIVE_STATES = new Set(['waiting', 'active', 'delayed', 'waiting-children', 'prioritized']);
+
+async function isBullJobActive(jobId) {
+    try {
+        const bullJob = await ragIndexQueue.getJob(jobId);
+        if (!bullJob) {
+            return false;
+        }
+        const state = await bullJob.getState();
+        return BULL_ACTIVE_STATES.has(state);
+    } catch (err) {
+        console.warn(`[RagHandler] Не удалось проверить состояние задачи ${jobId} в BullMQ:`, err?.message || err);
+        return true;
+    }
+}
 
 function parseBooleanFlag(value, defaultValue = true) {
     if (typeof value !== 'string') {
@@ -185,29 +200,32 @@ async function handleRagIndex(req, res, user) {
         return sendJson(res, 400, { error: 'Ожидается multipart/form-data с полем file' });
     }
 
+    const activeJob = await getActiveJob(isBullJobActive);
+    if (activeJob) {
+        return sendJson(res, 409, {
+            error: 'Индексация уже выполняется. Дождитесь завершения текущей задачи.',
+            activeJobId: activeJob.jobId,
+        });
+    }
+
     await fs.promises.mkdir(config.rag.uploadDir, { recursive: true });
     const jobId = crypto.randomUUID();
     const tempFilePath = path.join(config.rag.uploadDir, `${jobId}.json`);
-    let jobEnqueued = false;
 
+    let queued;
     try {
         const { originalFileName, recreateCollection } = await parseMultipartUpload(req, tempFilePath);
         await validateTelegramJsonFile(tempFilePath);
 
-        const queued = await enqueueIndexingJob({
+        queued = await enqueueIndexingJob({
             jobId,
             filePath: tempFilePath,
             originalFileName,
             recreateCollection,
             userId: user.userId,
         });
-        jobEnqueued = true;
-
-        return sendJson(res, 202, queued);
     } catch (err) {
-        if (!jobEnqueued) {
-            await fs.promises.unlink(tempFilePath).catch(() => {});
-        }
+        await fs.promises.unlink(tempFilePath).catch(() => {});
         if (res.headersSent) {
             return;
         }
@@ -217,6 +235,8 @@ async function handleRagIndex(req, res, user) {
         console.error('[RagHandler] Ошибка постановки задачи индексации:', err);
         return sendJson(res, 500, { error: 'Не удалось поставить файл в очередь индексации' });
     }
+
+    return sendJson(res, 202, queued);
 }
 
 async function handleGetJobStatus(req, res, user, jobId) {
@@ -261,7 +281,7 @@ async function handleGetRagStats(req, res) {
             qdrantError: err?.message || 'Qdrant недоступен',
         })),
         getLastIndexMeta(),
-        getActiveJob(),
+        getActiveJob(isBullJobActive),
     ]);
 
     return sendJson(res, 200, {

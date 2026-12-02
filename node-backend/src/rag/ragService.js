@@ -1,10 +1,11 @@
+import { config } from '../config.js';
 import { generateRagAnswer } from './llmClient.js';
 import { embedQuery } from './ollamaClient.js';
 import { searchPoints } from './qdrantClient.js';
 
 const MAX_QUESTION_LENGTH = 1000;
 const SEARCH_LIMIT = 6;
-const SEARCH_SCORE_THRESHOLD = 0.32;
+const DEFAULT_SEARCH_SCORE_THRESHOLD = 0.32;
 
 function createInvalidQuestionError(message) {
     const error = new Error(message);
@@ -61,18 +62,20 @@ function selectAnswerSources(llmResult, hits, sourceByMessageId) {
         }
     }
 
-    // Если LLM дала ответ без конкретных usedMessageIds — берём источники из наиболее релевантного чанка
+    // Если LLM дала ответ без конкретных usedMessageIds — берём дедуплицированные источники из топ-2 чанков
     if (selected.length === 0 && hits.length > 0) {
-        const topMessages = Array.isArray(hits[0]?.payload?.sourceMessages)
-            ? hits[0].payload.sourceMessages
-            : [];
+        for (const hit of hits.slice(0, 2)) {
+            const topMessages = Array.isArray(hit?.payload?.sourceMessages)
+                ? hit.payload.sourceMessages
+                : [];
 
-        for (const msg of topMessages) {
-            const key = String(msg?.messageId ?? '');
-            const source = sourceByMessageId.get(key);
-            if (source && !seen.has(key)) {
-                seen.add(key);
-                selected.push(source);
+            for (const msg of topMessages) {
+                const key = String(msg?.messageId ?? '');
+                const source = sourceByMessageId.get(key);
+                if (source && !seen.has(key)) {
+                    seen.add(key);
+                    selected.push(source);
+                }
             }
         }
     }
@@ -93,9 +96,10 @@ export async function answerQuestion(question) {
     }
 
     const queryVector = await embedQuery(cleanQuestion);
+    const scoreThreshold = config.rag.searchScoreThreshold ?? DEFAULT_SEARCH_SCORE_THRESHOLD;
     const hits = await searchPoints(queryVector, {
         limit: SEARCH_LIMIT,
-        scoreThreshold: SEARCH_SCORE_THRESHOLD,
+        scoreThreshold,
     });
 
     if (hits.length === 0) {

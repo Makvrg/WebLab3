@@ -123,15 +123,81 @@ function tryParseJsonResponse(rawText) {
     return null;
 }
 
+function resolveAllowedId(rawId, allowedIdsMap) {
+    if (rawId === undefined || rawId === null) {
+        return null;
+    }
+
+    const direct = String(rawId).trim();
+    if (!direct) {
+        return null;
+    }
+    if (allowedIdsMap.has(direct)) {
+        return allowedIdsMap.get(direct);
+    }
+
+    const normalizedMatch = direct.match(/^\[?\s*(?:id\s*:?\s*|#)?\s*([A-Za-z0-9_-]+)\s*]?$/i);
+    if (normalizedMatch?.[1] && allowedIdsMap.has(normalizedMatch[1])) {
+        return allowedIdsMap.get(normalizedMatch[1]);
+    }
+
+    const embeddedMatch = direct.match(/(?:id\s*:?\s*|#)([A-Za-z0-9_-]+)/i);
+    if (embeddedMatch?.[1] && allowedIdsMap.has(embeddedMatch[1])) {
+        return allowedIdsMap.get(embeddedMatch[1]);
+    }
+
+    return null;
+}
+
+/**
+ * Извлекает из произвольного текста уникальные ID сообщений, реально присутствующие в allowedIdsMap.
+ */
+export function extractAllowedIdsFromText(text, allowedIdsMap) {
+    if (typeof text !== 'string' || text.trim().length === 0 || !(allowedIdsMap instanceof Map) || allowedIdsMap.size === 0) {
+        return [];
+    }
+
+    const extracted = [];
+    const seenKeys = new Set();
+
+    const addIfAllowed = (candidate) => {
+        if (!candidate) {
+            return;
+        }
+        const key = String(candidate).trim();
+        if (allowedIdsMap.has(key) && !seenKeys.has(key)) {
+            seenKeys.add(key);
+            extracted.push(allowedIdsMap.get(key));
+        }
+    };
+
+    const explicitIdRe = /(?:\[\s*id\s*:?\s*|\bid\s*:?\s*|#)([A-Za-z0-9_-]+)\s*]?/gi;
+    for (const match of text.matchAll(explicitIdRe)) {
+        addIfAllowed(match[1]);
+    }
+
+    if (extracted.length > 0) {
+        return extracted;
+    }
+
+    const tokenRe = /\b([A-Za-z0-9_-]+)\b/g;
+    for (const match of text.matchAll(tokenRe)) {
+        addIfAllowed(match[1]);
+    }
+
+    return extracted;
+}
+
 function normalizeLlmResult(rawContent, allowedIdsMap) {
     const parsed = tryParseJsonResponse(rawContent);
 
     if (!parsed) {
+        const extractedIds = rawContent ? extractAllowedIdsFromText(rawContent, allowedIdsMap) : [];
         return {
             status: rawContent ? 'PARTIAL' : 'NOT_FOUND',
             answer: rawContent || 'Не удалось получить содержательный ответ от языковой модели.',
             missingInfo: null,
-            usedMessageIds: [],
+            usedMessageIds: extractedIds,
         };
     }
 
@@ -145,13 +211,29 @@ function normalizeLlmResult(rawContent, allowedIdsMap) {
         : null;
 
     const usedMessageIds = [];
-    const seenIds = new Set();
-    if (status !== 'NOT_FOUND' && Array.isArray(parsed.usedMessageIds)) {
-        for (const rawId of parsed.usedMessageIds) {
-            const key = String(rawId ?? '').trim();
-            if (allowedIdsMap.has(key) && !seenIds.has(key)) {
-                seenIds.add(key);
-                usedMessageIds.push(allowedIdsMap.get(key));
+    const seenKeys = new Set();
+    if (status !== 'NOT_FOUND') {
+        if (Array.isArray(parsed.usedMessageIds)) {
+            for (const rawId of parsed.usedMessageIds) {
+                const resolved = resolveAllowedId(rawId, allowedIdsMap);
+                if (resolved !== null && resolved !== undefined) {
+                    const key = String(resolved);
+                    if (!seenKeys.has(key)) {
+                        seenKeys.add(key);
+                        usedMessageIds.push(resolved);
+                    }
+                }
+            }
+        }
+
+        if (usedMessageIds.length === 0) {
+            const fromAnswer = extractAllowedIdsFromText(answer, allowedIdsMap);
+            for (const resolved of fromAnswer) {
+                const key = String(resolved);
+                if (!seenKeys.has(key)) {
+                    seenKeys.add(key);
+                    usedMessageIds.push(resolved);
+                }
             }
         }
     }
