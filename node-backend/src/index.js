@@ -5,6 +5,8 @@ import { authenticateRequest } from './security/jwtVerifier.js';
 import { appEvents } from './events.js';
 import { handleCsvExport } from './csv/csvExportStream.js';
 import { handleCsvImport } from './csv/csvImportHandler.js';
+import { handleRagRoute } from './rag/ragHandler.js';
+import { closeRagQueueAndWorker, startRagWorker } from './rag/ragWorker.js';
 import { PeerManager } from './webrtc/peerManager.js';
 
 const LISTEN_HOST = '0.0.0.0';
@@ -111,6 +113,10 @@ const server = http.createServer(async (req, res) => {
          return await handleCsvImport(req, res, searchParams);
       }
 
+      if (await handleRagRoute(req, res, pathname)) {
+         return;
+      }
+
       return sendJson(res, HTTP_STATUS.NOT_FOUND, { error: 'Not Found', path: pathname });
    } catch (err) {
       if (err.message === 'PAYLOAD_TOO_LARGE') {
@@ -129,7 +135,7 @@ const server = http.createServer(async (req, res) => {
 
 let isShuttingDown = false;
 
-function shutdown(signal) {
+async function shutdown(signal) {
    if (isShuttingDown) {
       return;
    }
@@ -144,6 +150,10 @@ function shutdown(signal) {
    }, SHUTDOWN_TIMEOUT_MS);
    forceExitTimer.unref();
 
+   await closeRagQueueAndWorker().catch((err) => {
+      console.warn('[System] Ошибка остановки RAG-очереди/воркера:', err?.message || err);
+   });
+
    server.close(() => {
       clearTimeout(forceExitTimer);
       console.log('[System] Сервер остановлен');
@@ -155,6 +165,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 async function bootstrap() {
+   startRagWorker();
    server.listen(config.port, LISTEN_HOST, () => {
       console.log(`node-backend listening on ${LISTEN_HOST}:${config.port}`);
    });

@@ -5,6 +5,7 @@ import {
     CHANNEL_TYPES,
     createCsvProgressPayload,
     createPongPayload,
+    createRagProgressPayload,
     createStudentEventPayload,
 } from './protocol.js';
 
@@ -280,6 +281,19 @@ export class PeerManager {
         }
     }
 
+    #sendToSession(session, serialized, eventTypeLabel) {
+        if (session.dataChannel && session.dataChannel.readyState === 'open') {
+            try {
+                session.dataChannel.send(serialized);
+            } catch (err) {
+                console.warn(
+                    `[WebRTC] Не удалось отправить ${eventTypeLabel} пиру ${session.peerId}:`,
+                    err?.message || err
+                );
+            }
+        }
+    }
+
     bindAppEvents(appEvents) {
         if (!appEvents || this.boundEmitters.has(appEvents)) {
             return;
@@ -290,22 +304,11 @@ export class PeerManager {
             if (!auditEvent) {
                 return;
             }
-            const payload = createStudentEventPayload(auditEvent);
-            const serialized = JSON.stringify(payload);
+            const serialized = JSON.stringify(createStudentEventPayload(auditEvent));
 
             for (const session of this.sessions.values()) {
-                if (session.role !== ADMIN_ROLE) {
-                    continue;
-                }
-                if (session.dataChannel && session.dataChannel.readyState === 'open') {
-                    try {
-                        session.dataChannel.send(serialized);
-                    } catch (err) {
-                        console.warn(
-                            `[WebRTC] Не удалось отправить STUDENT_EVENT пиру ${session.peerId}:`,
-                            err?.message || err
-                        );
-                    }
+                if (session.role === ADMIN_ROLE) {
+                    this.#sendToSession(session, serialized, CHANNEL_TYPES.STUDENT_EVENT);
                 }
             }
         });
@@ -314,23 +317,36 @@ export class PeerManager {
             if (!progressEvent || progressEvent.userId === undefined || progressEvent.userId === null) {
                 return;
             }
-            const payload = createCsvProgressPayload(progressEvent);
-            const serialized = JSON.stringify(payload);
+            const serialized = JSON.stringify(createCsvProgressPayload(progressEvent));
 
             for (const session of this.sessions.values()) {
-                if (session.userId !== progressEvent.userId) {
+                if (session.userId === progressEvent.userId) {
+                    this.#sendToSession(session, serialized, CHANNEL_TYPES.CSV_PROGRESS);
+                }
+            }
+        });
+
+        appEvents.on('rag:progress', (progressEvent) => {
+            if (!progressEvent) {
+                return;
+            }
+            const serialized = JSON.stringify(createRagProgressPayload(progressEvent));
+            const targetUserId = progressEvent.userId ?? null;
+            const otherAdmins = [];
+
+            for (const session of this.sessions.values()) {
+                if (session.role !== ADMIN_ROLE) {
                     continue;
                 }
-                if (session.dataChannel && session.dataChannel.readyState === 'open') {
-                    try {
-                        session.dataChannel.send(serialized);
-                    } catch (err) {
-                        console.warn(
-                            `[WebRTC] Не удалось отправить CSV_PROGRESS пиру ${session.peerId}:`,
-                            err?.message || err
-                        );
-                    }
+                if (targetUserId !== null && session.userId === targetUserId) {
+                    this.#sendToSession(session, serialized, CHANNEL_TYPES.RAG_PROGRESS);
+                } else {
+                    otherAdmins.push(session);
                 }
+            }
+
+            for (const session of otherAdmins) {
+                this.#sendToSession(session, serialized, CHANNEL_TYPES.RAG_PROGRESS);
             }
         });
     }

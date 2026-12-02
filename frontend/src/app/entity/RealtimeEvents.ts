@@ -39,3 +39,36 @@ export interface CsvProgressEvent {
   skipped: number;
   errors: CsvSkippedRowError[];
 }
+
+export type RagJobStatus = 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+
+export type RagJobStage =
+  | 'QUEUED'
+  | 'PARSING'
+  | 'CLEANING'
+  | 'CHUNKING'
+  | 'EMBEDDING'
+  | 'UPSERTING'
+  | 'COMPLETED'
+  | 'FAILED';
+
+export interface RagIndexingStats {
+  totalRawMessages: number;
+  cleanedCount: number;
+  chunkCount: number;
+  periodStart: string | null;
+  periodEnd: string | null;
+}
+
+export interface RagProgressEvent {
+  type: 'RAG_PROGRESS';
+  userId: number | null;
+  jobId: string;
+  status: RagJobStatus;
+  stage: RagJobStage;
+  processedChunks: number;
+  totalChunks: number;
+  message: string;
+  stats: RagIndexingStats | null;
+  error: string | null;
+}

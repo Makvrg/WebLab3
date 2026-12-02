@@ -15,6 +15,7 @@ import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Observable, Subject, firstValueFrom } from 'rxjs';
 import {
   CsvProgressEvent,
+  RagProgressEvent,
   StudentRealtimeEvent,
   WebRtcConnectionStatus,
 } from '../entity/RealtimeEvents';
@@ -32,7 +33,11 @@ interface ChannelPongMessage {
   ts: number;
 }
 
-type InboundChannelMessage = StudentRealtimeEvent | CsvProgressEvent | ChannelPongMessage;
+type InboundChannelMessage =
+  | StudentRealtimeEvent
+  | CsvProgressEvent
+  | RagProgressEvent
+  | ChannelPongMessage;
 
 const WEBRTC_ICE_SERVERS_STATE_KEY = makeStateKey<RTCIceServer[]>('WEBRTC_ICE_SERVERS');
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
@@ -74,6 +79,11 @@ export class WebRtcService implements OnDestroy {
     new Subject<CsvProgressEvent>();
   readonly csvProgress$: Observable<CsvProgressEvent> =
     this._csvProgress$.asObservable();
+
+  private readonly _ragProgress$: Subject<RagProgressEvent> =
+    new Subject<RagProgressEvent>();
+  readonly ragProgress$: Observable<RagProgressEvent> =
+    this._ragProgress$.asObservable();
 
   private pc: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
@@ -123,6 +133,7 @@ export class WebRtcService implements OnDestroy {
     this.disconnect();
     this._studentEvents$.complete();
     this._csvProgress$.complete();
+    this._ragProgress$.complete();
   }
 
   private resolveIceServers(): RTCIceServer[] {
@@ -218,6 +229,13 @@ export class WebRtcService implements OnDestroy {
       if (parsed.type === 'CSV_PROGRESS') {
         this.ngZone.run(() => {
           this._csvProgress$.next(parsed);
+        });
+        return;
+      }
+
+      if (parsed.type === 'RAG_PROGRESS') {
+        this.ngZone.run(() => {
+          this._ragProgress$.next(parsed);
         });
       }
     };

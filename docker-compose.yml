@@ -43,6 +43,8 @@ services:
 
   node-backend:
     build: ./node-backend
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "40000-40009:40000-40009/udp"
     environment:
@@ -55,10 +57,42 @@ services:
       WEBRTC_PORT_MIN: 40000
       WEBRTC_PORT_MAX: 40009
       WEBRTC_ICE_SERVERS: ${WEBRTC_ICE_SERVERS:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-vyazma_baraholka}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-bge-m3}
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      RAG_UPLOAD_DIR: /app/data/uploads
     volumes:
       - ./secrets/jwt_public.pem:/run/secrets/jwt_public.pem:ro
+      - rag_uploads:/app/data/uploads
     depends_on:
-      - backend
+      backend:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
 
   postgres:
     image: postgres:17
@@ -79,3 +113,6 @@ services:
 
 volumes:
   postgres_data:
+  redis_data:
+  qdrant_data:
+  rag_uploads:

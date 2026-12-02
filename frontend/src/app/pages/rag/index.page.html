@@ -1,0 +1,358 @@
+<div class="rag-page">
+  <div class="page-subheader">
+    <div>
+      <h2>Умный поиск по объявлениям (RAG)</h2>
+      <p class="page-subtitle">
+        Чат «ВЯЗЬМА БАРАХОЛКА» &bull; Векторный поиск по переписке и ответы с проверкой источников
+      </p>
+    </div>
+
+    <div class="subheader-actions">
+      <button
+        type="button"
+        class="btn"
+        [disabled]="isStatsLoading()"
+        (click)="refreshStats()"
+      >
+        @if (isStatsLoading()) {
+          <span class="spinner spinner-dark"></span>
+        }
+        Обновить статус
+      </button>
+    </div>
+  </div>
+
+  <!-- Блок 1: Статус базы знаний и индексация -->
+  <section class="card rag-section">
+    <div class="section-header">
+      <h3>База знаний (Qdrant)</h3>
+      @if (hasIndexedData()) {
+        <span class="status-pill status-pill-ready">Индекс готов</span>
+      } @else {
+        <span class="status-pill status-pill-empty">Индекс пуст</span>
+      }
+    </div>
+
+    @if (statsError()) {
+      <div class="alert-box alert-danger" role="alert">
+        {{ statsError() }}
+      </div>
+    }
+
+    @if (stats()?.qdrantAvailable === false) {
+      <div class="alert-box alert-warning" role="alert">
+        Векторная БД Qdrant временно недоступна: {{ stats()?.qdrantError || 'нет соединения' }}
+      </div>
+    }
+
+    <div class="index-summary-grid">
+      <div class="summary-metric">
+        <span class="metric-label">Фрагментов в индексе</span>
+        <span class="metric-value">{{ stats()?.pointsCount ?? 0 }}</span>
+      </div>
+
+      <div class="summary-metric">
+        <span class="metric-label">Сообщений очищено / всего</span>
+        <span class="metric-value">
+          @if (lastRawCount() > 0) {
+            {{ lastCleanedCount() }} / {{ lastRawCount() }}
+          } @else {
+            —
+          }
+        </span>
+      </div>
+
+      <div class="summary-metric">
+        <span class="metric-label">Период переписки</span>
+        <span class="metric-value metric-value-sm">
+          @if (lastPeriodStart() && lastPeriodEnd()) {
+            {{ lastPeriodStart() | date: 'dd.MM.yyyy' }} &ndash; {{ lastPeriodEnd() | date: 'dd.MM.yyyy' }}
+          } @else {
+            —
+          }
+        </span>
+      </div>
+
+      <div class="summary-metric">
+        <span class="metric-label">Последняя индексация</span>
+        <span class="metric-value metric-value-sm">
+          @if (lastIndexedAt()) {
+            {{ lastIndexedAt() | date: 'dd.MM.yyyy HH:mm' }}
+          } @else {
+            Ещё не выполнялась
+          }
+        </span>
+      </div>
+    </div>
+
+    @if (isAdmin()) {
+      <div class="admin-indexing-panel">
+        <h4>Индексация выгрузки Telegram (Admin)</h4>
+        <p class="panel-hint">
+          Загрузите экспортированный файл <code>result.json</code> (до 50 МБ). Обработка выполняется в фоне с трансляцией прогресса в реальном времени.
+        </p>
+
+        @if (uploadError()) {
+          <div class="alert-box alert-danger" role="alert">
+            {{ uploadError() }}
+          </div>
+        }
+
+        <div
+          class="dropzone"
+          [class.dropzone-active]="isDragOver()"
+          [class.dropzone-disabled]="isUploading() || isJobActive()"
+          (dragover)="onDragOver($event)"
+          (dragleave)="onDragLeave($event)"
+          (drop)="onDrop($event)"
+        >
+          <input
+            #ragFileInput
+            type="file"
+            accept=".json,application/json"
+            class="file-input-hidden"
+            [disabled]="isUploading() || isJobActive()"
+            (change)="onFileSelected($event)"
+          />
+
+          @if (selectedFile(); as file) {
+            <div class="selected-file-info">
+              <span class="file-name">{{ file.name }}</span>
+              <span class="file-size">({{ formatFileSize(file.size) }})</span>
+              @if (!isUploading() && !isJobActive()) {
+                <button
+                  type="button"
+                  class="btn btn-small"
+                  (click)="ragFileInput.click()"
+                >
+                  Выбрать другой
+                </button>
+              }
+            </div>
+          } @else {
+            <p class="dropzone-text">Перетащите файл <code>result.json</code> сюда или выберите на компьютере</p>
+            <button
+              type="button"
+              class="btn"
+              [disabled]="isUploading() || isJobActive()"
+              (click)="ragFileInput.click()"
+            >
+              Выбрать JSON-файл
+            </button>
+          }
+        </div>
+
+        <div class="indexing-controls">
+          <label class="checkbox-group">
+            <input
+              type="checkbox"
+              [checked]="recreateIndex()"
+              [disabled]="isUploading() || isJobActive()"
+              (change)="onToggleRecreate($event)"
+            />
+            <span>Пересоздать индекс с нуля (удалить старую коллекцию)</span>
+          </label>
+
+          <button
+            type="button"
+            class="btn btn-primary"
+            [disabled]="!canStartIndexing()"
+            (click)="onStartIndexing()"
+          >
+            @if (isUploading()) {
+              <span class="spinner"></span>
+              <span>Отправка файла...</span>
+            } @else {
+              <span>Запустить индексацию</span>
+            }
+          </button>
+        </div>
+
+        @if (currentJob(); as job) {
+          <div class="job-progress-card">
+            <div class="job-progress-top">
+              <div>
+                <span class="job-stage-title">{{ currentStageLabel() }}</span>
+                <span class="job-id-badge">ID задачи: <code>{{ job.jobId }}</code></span>
+              </div>
+
+              <div class="job-counters">
+                @if (job.totalChunks > 0) {
+                  <span>{{ job.processedChunks }} / {{ job.totalChunks }} чанков ({{ jobProgressPercent() }}%)</span>
+                } @else {
+                  <span>{{ jobProgressPercent() }}%</span>
+                }
+              </div>
+            </div>
+
+            <div
+              class="progress-track"
+              role="progressbar"
+              [attr.aria-valuenow]="jobProgressPercent()"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <div
+                class="progress-fill"
+                [class.progress-fill-completed]="job.status === 'COMPLETED'"
+                [class.progress-fill-failed]="job.status === 'FAILED'"
+                [class.progress-fill-indeterminate]="isIndeterminateProgress()"
+                [style.width.%]="isIndeterminateProgress() ? null : jobProgressPercent()"
+              ></div>
+            </div>
+
+            <p class="job-status-message">
+              {{ job.message }}
+              @if (isJobActive() && webrtcStatus() !== 'connected') {
+                <span class="polling-hint">(резервный HTTP-опрос: WebRTC отключён)</span>
+              }
+            </p>
+
+            @if (job.status === 'FAILED') {
+              <div class="alert-box alert-danger job-error-box" role="alert">
+                {{ job.error || 'Индексация завершилась с ошибкой.' }}
+              </div>
+            }
+
+            @if (job.status === 'COMPLETED' && job.stats; as jobStats) {
+              <div class="alert-box alert-success job-result-box">
+                <strong>Индексация успешно завершена:</strong>
+                период {{ jobStats.periodStart | date: 'dd.MM.yyyy' }} &ndash; {{ jobStats.periodEnd | date: 'dd.MM.yyyy' }},
+                очищено {{ jobStats.cleanedCount }} из {{ jobStats.totalRawMessages }} сообщений,
+                загружено {{ jobStats.chunkCount }} чанков.
+              </div>
+            }
+          </div>
+        }
+      </div>
+    }
+  </section>
+
+  <!-- Блок 2: Поиск и вопрос по объявлениям -->
+  <section class="card rag-section">
+    <div class="section-header">
+      <h3>Вопрос по объявлениям</h3>
+    </div>
+
+    @if (!hasIndexedData() && !isStatsLoading()) {
+      <div class="alert-box alert-warning" role="status">
+        @if (isAdmin()) {
+          База знаний пока пуста. Загрузите файл <code>result.json</code> в разделе выше, чтобы активировать поиск.
+        } @else {
+          База знаний пока пуста. Обратитесь к администратору для индексации выгрузки чата.
+        }
+      </div>
+    }
+
+    <div class="form-group">
+      <label for="rag-question-input">Задайте вопрос по объявлениям чата</label>
+      <textarea
+        id="rag-question-input"
+        rows="3"
+        [attr.maxlength]="maxQuestionLength"
+        [value]="questionText()"
+        [disabled]="isQuerying()"
+        placeholder="Например: Продаётся ли велосипед или детская коляска, сколько стоит и в каком состоянии?"
+        (input)="onQuestionInput($event)"
+        (keydown)="onQuestionKeydown($event)"
+      ></textarea>
+      <div class="question-meta">
+        <span class="field-hint">Совет: нажмите Ctrl+Enter для быстрой отправки</span>
+        <span class="field-hint">{{ questionText().length }} / {{ maxQuestionLength }}</span>
+      </div>
+    </div>
+
+    <div class="examples-bar">
+      <span class="examples-label">Примеры вопросов:</span>
+      <div class="examples-list">
+        @for (example of exampleQuestions; track example) {
+          <button
+            type="button"
+            class="example-chip"
+            [disabled]="isQuerying()"
+            (click)="onSelectExample(example)"
+          >
+            {{ example }}
+          </button>
+        }
+      </div>
+    </div>
+
+    <div class="query-actions">
+      <button
+        type="button"
+        class="btn btn-primary"
+        [disabled]="!canSubmitQuery()"
+        (click)="onSubmitQuestion()"
+      >
+        @if (isQuerying()) {
+          <span class="spinner"></span>
+          <span>Поиск и анализ...</span>
+        } @else {
+          <span>Найти ответ</span>
+        }
+      </button>
+    </div>
+
+    @if (queryError()) {
+      <div class="alert-box alert-danger query-alert" role="alert">
+        {{ queryError() }}
+      </div>
+    }
+
+    @if (queryResult(); as result) {
+      <div class="answer-card">
+        <div class="answer-header">
+          <span
+            class="answer-status-badge"
+            [class.badge-answered]="result.status === 'ANSWERED'"
+            [class.badge-partial]="result.status === 'PARTIAL'"
+            [class.badge-not-found]="result.status === 'NOT_FOUND'"
+          >
+            {{ getAnswerStatusLabel(result.status) }}
+          </span>
+        </div>
+
+        <div class="answer-body">
+          {{ result.answer }}
+        </div>
+
+        @if (result.status === 'PARTIAL' && result.missingInfo) {
+          <div class="alert-box alert-warning missing-info-box" role="status">
+            <strong>Чего не хватает в найденных сообщениях:</strong>
+            {{ result.missingInfo }}
+          </div>
+        }
+
+        @if (result.status === 'NOT_FOUND') {
+          <div class="not-found-hint">
+            Попробуйте сформулировать запрос иначе, использовать синонимы или более общие названия товаров.
+          </div>
+        }
+
+        @if (result.sources.length > 0) {
+          <div class="sources-section">
+            <h4>Сообщения-источники ({{ result.sources.length }})</h4>
+            <div class="sources-list">
+              @for (src of result.sources; track src.messageId) {
+                <article class="source-card">
+                  <div class="source-meta">
+                    <span class="source-author">{{ src.author }}</span>
+                    <div class="source-meta-right">
+                      @if (formatScorePercent(src.score); as scorePct) {
+                        <span class="source-score">Релевантность: {{ scorePct }}</span>
+                      }
+                      <span class="source-date">{{ src.date | date: 'dd.MM.yyyy HH:mm' }}</span>
+                      <span class="source-id">ID: #{{ src.messageId }}</span>
+                    </div>
+                  </div>
+                  <blockquote class="source-quote">{{ src.quote }}</blockquote>
+                </article>
+              }
+            </div>
+          </div>
+        }
+      </div>
+    }
+  </section>
+</div>

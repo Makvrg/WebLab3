@@ -36,8 +36,9 @@ export default defineEventHandler(
     const isAuth: boolean = !!role || !!refreshToken;
     const isAuthPage: boolean = path === '/login' || path === '/register';
     const isAuditPage: boolean = path === '/audit' || path.startsWith('/audit/');
+    const isRagPage: boolean = path === '/rag' || path.startsWith('/rag/');
     const isProtectedPage: boolean =
-      path.startsWith('/students') || path === '/profile' || isAuditPage;
+      path.startsWith('/students') || path === '/profile' || isAuditPage || isRagPage;
     const isAdminOnlyPage: boolean =
       path === '/students/create' || /^\/students\/\d+\/edit$/.test(path) || isAuditPage;
 
