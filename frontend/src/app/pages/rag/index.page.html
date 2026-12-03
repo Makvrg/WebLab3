@@ -311,6 +311,16 @@
           >
             {{ getAnswerStatusLabel(result.status) }}
           </span>
+
+          @if (result.meta; as meta) {
+            <span class="answer-meta-info">
+              Токены BGE: {{ meta.queryTokens }} / {{ meta.maxBgeTokens }}
+              @if (meta.wasSequentiallyChunked) {
+                (последовательно: {{ meta.segmentsCount }} сегм.)
+              }
+              &bull; Найдено объявлений: {{ result.sources.length }}
+            </span>
+          }
         </div>
 
         <div class="answer-body">

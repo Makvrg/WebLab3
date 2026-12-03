@@ -65,6 +65,15 @@ function readEnvThreshold(name, fallback) {
     return fallback;
 }
 
+function readEnvPositiveInt(name, fallback = null) {
+    const raw = process.env[name];
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+        return fallback;
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export const config = {
     port: Number(process.env.PORT),
     javaBackendUrl: process.env.JAVA_BACKEND_URL,
@@ -81,10 +90,12 @@ export const config = {
         qdrantCollection: readEnvString('QDRANT_COLLECTION', 'vyazma_baraholka'),
         ollamaBaseUrl: normalizeUrl(process.env.OLLAMA_BASE_URL, 'http://host.docker.internal:11434'),
         ollamaEmbedModel: readEnvString('OLLAMA_EMBED_MODEL', 'bge-m3'),
+        ollamaEmbedMaxTokens: readEnvPositiveInt('OLLAMA_EMBED_MAX_TOKENS', null),
+        maxQuestionLength: readEnvPositiveInt('RAG_MAX_QUESTION_LENGTH', 1000),
         llmApiBaseUrl: normalizeUrl(process.env.LLM_API_BASE_URL),
         llmApiKey: readEnvString('LLM_API_KEY'),
         llmModel: readEnvString('LLM_MODEL'),
         uploadDir: readEnvString('RAG_UPLOAD_DIR', '/app/data/uploads'),
-        searchScoreThreshold: readEnvThreshold('RAG_SCORE_THRESHOLD', 0.32),
+        searchScoreThreshold: readEnvThreshold('RAG_SCORE_THRESHOLD', 0.24),
     },
 };

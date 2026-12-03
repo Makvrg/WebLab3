@@ -320,6 +320,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.answer-meta-info {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .answer-status-badge {

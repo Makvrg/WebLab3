@@ -1,18 +1,54 @@
 import { config } from '../config.js';
 
-const LLM_TIMEOUT_MS = 60_000;
+const LLM_TIMEOUT_MS = 90_000;
 const MAX_NETWORK_RETRIES = 2;
 const RETRY_DELAY_MS = 800;
 const VALID_STATUSES = new Set(['ANSWERED', 'PARTIAL', 'NOT_FOUND']);
+
+/**
+ * JSON Schema для паттерна Structured Output (strict: true):
+ * гарантирует на уровне декодирования LLM строгую структуру ответа, типы и обязательные поля.
+ */
+export const RAG_ANSWER_RESPONSE_SCHEMA = Object.freeze({
+    name: 'rag_answer',
+    strict: true,
+    schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['status', 'answer', 'missingInfo', 'usedMessageIds'],
+        properties: {
+            status: {
+                type: 'string',
+                enum: ['ANSWERED', 'PARTIAL', 'NOT_FOUND'],
+                description: 'Итоговый статус полноты подтверждения ответа по найденным сообщениям',
+            },
+            answer: {
+                type: 'string',
+                description: 'Структурированный ответ на русском языке со ссылками на [ID: ...]',
+            },
+            missingInfo: {
+                type: ['string', 'null'],
+                description: 'Перечень недостающих данных при статусе PARTIAL, иначе null',
+            },
+            usedMessageIds: {
+                type: 'array',
+                items: {
+                    type: ['integer', 'string'],
+                },
+                description: 'Список ID сообщений из переданных фрагментов, подтверждающих ответ',
+            },
+        },
+    },
+});
 
 const SYSTEM_PROMPT = `Ты ассистент по поиску объявлений в Telegram-чате «ВЯЗЬМА БАРАХОЛКА».
 Отвечай ТОЛЬКО на основании переданных фрагментов переписки.
 Ничего не додумывай и не выдумывай: запрещено придумывать цены, характеристики, контакты, адреса, районы или наличие товара, если их нет в тексте фрагментов.
 
 Правила поведения для 3 ситуаций:
-1) Если найденные сообщения полностью отвечают на вопрос -> поставь "status": "ANSWERED", дай чёткий ответ на русском языке, перечисли подтверждённые факты со ссылками на ID сообщений (например: [ID: 12345]), а "missingInfo" укажи null.
-2) Если найденные сообщения подтверждают только ЧАСТЬ ответа (например, товар упоминается, но запрашиваемая характеристика — размер, цена, район, состояние или актуальность — не указана) -> поставь "status": "PARTIAL", приведи только известные из текста сведения со ссылками на ID и явно укажи в "missingInfo", каких именно данных не хватает.
-3) Если в переданных фрагментах нет подтверждения или нет релевантного товара -> поставь "status": "NOT_FOUND", честно сообщи об этом в "answer", укажи "usedMessageIds": [], а "missingInfo": null.
+1) Если найденные сообщения отвечают на вопрос -> поставь "status": "ANSWERED", дай структурированный ответ на русском языке, перечисли ВСЕ подходящие объявления/предложения из переданных фрагментов (не ограничивайся 1-2 примерами, если их больше!), укажи цену, состояние, автора, отметку ПРОДАНО (если есть в тексте) и ссылку на ID сообщения [ID: 12345] для каждого объявления. В "usedMessageIds" включи ID ВСЕХ подходящих объявлений, а "missingInfo" укажи null.
+2) Если найденные сообщения подтверждают только ЧАСТЬ ответа (например, товар продаётся, но запрашиваемая характеристика — размер, цена, район, год выпуска, состояние или объём — не указана автором) -> поставь "status": "PARTIAL", перечисли все найденные подходящие объявления со ссылками на ID и явно укажи в "missingInfo", каких именно данных не хватает.
+3) Если в переданных фрагментах нет релевантного товара или подтверждения -> поставь "status": "NOT_FOUND", честно сообщи об этом в "answer", укажи "usedMessageIds": [], а "missingInfo": null.
 
 Верни ответ СТРОГО в формате JSON-объекта без лишнего текста вокруг:
 {
@@ -273,14 +309,23 @@ async function fetchWithRetry(endpoint, options) {
     throw lastError;
 }
 
-async function callChatCompletions({ llmApiBaseUrl, llmApiKey, llmModel }, messages, useJsonFormat = true) {
+async function callChatCompletions(
+    { llmApiBaseUrl, llmApiKey, llmModel },
+    messages,
+    responseFormatMode = 'json_schema'
+) {
     const endpoint = `${llmApiBaseUrl}/chat/completions`;
     const body = {
         model: llmModel,
         temperature: 0.1,
         messages,
     };
-    if (useJsonFormat) {
+    if (responseFormatMode === 'json_schema') {
+        body.response_format = {
+            type: 'json_schema',
+            json_schema: RAG_ANSWER_RESPONSE_SCHEMA,
+        };
+    } else if (responseFormatMode === 'json_object') {
         body.response_format = { type: 'json_object' };
     }
 
@@ -304,9 +349,16 @@ async function callChatCompletions({ llmApiBaseUrl, llmApiKey, llmModel }, messa
 
     if (!response.ok) {
         const rawErr = await response.text().catch(() => '');
-        // Некоторые OpenAI-совместимые модели не поддерживают response_format: json_object — повторяем без него
-        if (useJsonFormat && response.status === 400 && /response_format/i.test(rawErr)) {
-            return callChatCompletions({ llmApiBaseUrl, llmApiKey, llmModel }, messages, false);
+        // Каскадный fallback для провайдеров без поддержки json_schema / response_format
+        if (response.status === 400 && /response_format|json_schema|schema/i.test(rawErr)) {
+            if (responseFormatMode === 'json_schema') {
+                console.warn('[LlmClient] Провайдер отклонил json_schema, откат на json_object');
+                return callChatCompletions({ llmApiBaseUrl, llmApiKey, llmModel }, messages, 'json_object');
+            }
+            if (responseFormatMode === 'json_object') {
+                console.warn('[LlmClient] Провайдер отклонил json_object, откат на обычный текстовый вывод');
+                return callChatCompletions({ llmApiBaseUrl, llmApiKey, llmModel }, messages, 'none');
+            }
         }
 
         let detail = rawErr.slice(0, 300);
@@ -361,6 +413,16 @@ export async function generateRagAnswer({ question, chunks = [] }) {
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user', content: userPrompt },
     ]);
+
+    const refusal = data?.choices?.[0]?.message?.refusal;
+    if (typeof refusal === 'string' && refusal.trim().length > 0) {
+        return {
+            status: 'NOT_FOUND',
+            answer: refusal.trim(),
+            missingInfo: null,
+            usedMessageIds: [],
+        };
+    }
 
     const rawContent = extractMessageContent(data);
     return normalizeLlmResult(rawContent, allowedIdsMap);

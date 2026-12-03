@@ -1,9 +1,14 @@
 import crypto from 'node:crypto';
+import { QdrantClient } from '@qdrant/js-client-rest';
 import { config } from '../config.js';
 
 const QDRANT_TIMEOUT_MS = 30_000;
 const DEFAULT_UPSERT_BATCH_SIZE = 64;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ensuredTextIndexCollections = new Set();
+let cachedClientUrl = null;
+let cachedClient = null;
 
 function getQdrantConfig() {
     const { qdrantUrl, qdrantCollection } = config.rag;
@@ -11,6 +16,19 @@ function getQdrantConfig() {
         throw new Error('Не настроены QDRANT_URL или QDRANT_COLLECTION');
     }
     return { qdrantUrl, qdrantCollection };
+}
+
+function getClient() {
+    const { qdrantUrl, qdrantCollection } = getQdrantConfig();
+    if (!cachedClient || cachedClientUrl !== qdrantUrl) {
+        cachedClientUrl = qdrantUrl;
+        cachedClient = new QdrantClient({
+            url: qdrantUrl,
+            timeout: QDRANT_TIMEOUT_MS,
+            checkCompatibility: false,
+        });
+    }
+    return { client: cachedClient, qdrantUrl, qdrantCollection };
 }
 
 function normalizePointId(id) {
@@ -44,50 +62,56 @@ function extractVectorSize(collectionResult) {
     return typeof firstNamed?.size === 'number' ? firstNamed.size : null;
 }
 
-async function qdrantRequest(pathname, { method = 'GET', body, allowNotFound = false } = {}) {
-    const { qdrantUrl } = getQdrantConfig();
-    const url = `${qdrantUrl}${pathname}`;
-    let response;
+function isNotFoundError(err) {
+    return err?.status === 404 || err?.statusCode === 404;
+}
+
+function wrapQdrantError(err, qdrantUrl, operation) {
+    const status = err?.status ?? err?.statusCode ?? null;
+    if (status) {
+        const detail = err?.data?.status?.error || err?.message || `HTTP ${status}`;
+        const error = new Error(`Qdrant вернул HTTP ${status} (${operation}): ${detail}`);
+        error.code = 'QDRANT_HTTP_ERROR';
+        error.status = status;
+        error.cause = err;
+        return error;
+    }
+
+    const reason = err?.name === 'TimeoutError'
+        ? `превышен таймаут ${QDRANT_TIMEOUT_MS} мс`
+        : (err?.message || String(err));
+    const error = new Error(`Ошибка подключения к Qdrant (${qdrantUrl}): ${reason}`);
+    error.code = 'QDRANT_CONNECTION_ERROR';
+    error.cause = err;
+    return error;
+}
+
+/**
+ * Гарантирует наличие полнотекстового индекса по полю chunkText для гибридного поиска.
+ */
+export async function ensureTextPayloadIndex() {
+    const { client, qdrantUrl, qdrantCollection } = getClient();
+    if (ensuredTextIndexCollections.has(qdrantCollection)) {
+        return;
+    }
 
     try {
-        response = await fetch(url, {
-            method,
-            headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-            body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: AbortSignal.timeout(QDRANT_TIMEOUT_MS),
+        await client.createPayloadIndex(qdrantCollection, {
+            field_name: 'chunkText',
+            field_schema: {
+                type: 'text',
+                tokenizer: 'word',
+                lowercase: true,
+            },
+            wait: true,
         });
+        ensuredTextIndexCollections.add(qdrantCollection);
     } catch (err) {
-        const reason = err?.name === 'TimeoutError'
-            ? `превышен таймаут ${QDRANT_TIMEOUT_MS} мс`
-            : (err?.message || String(err));
-        const error = new Error(`Ошибка подключения к Qdrant (${qdrantUrl}): ${reason}`);
-        error.code = 'QDRANT_CONNECTION_ERROR';
-        throw error;
-    }
-
-    if (response.status === 404 && allowNotFound) {
-        return { status: 404, data: null };
-    }
-
-    const rawText = await response.text().catch(() => '');
-    let parsed = null;
-    if (rawText) {
-        try {
-            parsed = JSON.parse(rawText);
-        } catch {
-            // оставляем parsed = null
+        if (isNotFoundError(err)) {
+            return;
         }
+        throw wrapQdrantError(err, qdrantUrl, `createPayloadIndex ${qdrantCollection}`);
     }
-
-    if (!response.ok) {
-        const detail = parsed?.status?.error || parsed?.error || rawText.slice(0, 300) || response.statusText;
-        const error = new Error(`Qdrant вернул HTTP ${response.status} (${method} ${pathname}): ${detail}`);
-        error.code = 'QDRANT_HTTP_ERROR';
-        error.status = response.status;
-        throw error;
-    }
-
-    return { status: response.status, data: parsed };
 }
 
 /**
@@ -98,115 +122,162 @@ export async function ensureCollection(vectorSize, { recreate = false } = {}) {
         throw new Error(`Некорректная размерность вектора для Qdrant: ${vectorSize}`);
     }
 
-    const { qdrantCollection } = getQdrantConfig();
-    const collectionPath = `/collections/${encodeURIComponent(qdrantCollection)}`;
+    const { client, qdrantUrl, qdrantCollection } = getClient();
 
-    if (recreate) {
-        await qdrantRequest(collectionPath, { method: 'DELETE', allowNotFound: true });
-    }
+    try {
+        if (recreate) {
+            ensuredTextIndexCollections.delete(qdrantCollection);
+            try {
+                await client.deleteCollection(qdrantCollection);
+            } catch (err) {
+                if (!isNotFoundError(err)) {
+                    throw err;
+                }
+            }
+        }
 
-    const existing = await qdrantRequest(collectionPath, { method: 'GET', allowNotFound: true });
-    if (existing.status === 404) {
-        await qdrantRequest(collectionPath, {
-            method: 'PUT',
-            body: {
+        const { exists } = await client.collectionExists(qdrantCollection);
+        if (!exists) {
+            await client.createCollection(qdrantCollection, {
                 vectors: {
                     size: vectorSize,
                     distance: 'Cosine',
                 },
-            },
-        });
-        return { created: true, recreated: recreate, vectorSize };
-    }
+            });
+            await ensureTextPayloadIndex().catch(() => {});
+            return { created: true, recreated: recreate, vectorSize };
+        }
 
-    const existingVectorSize = extractVectorSize(existing.data?.result);
-    if (existingVectorSize !== null && existingVectorSize !== vectorSize) {
-        throw new Error(
-            `Несовпадение размерности векторов коллекции "${qdrantCollection}": в Qdrant ${existingVectorSize}, получено ${vectorSize}`
-        );
-    }
+        const existingInfo = await client.getCollection(qdrantCollection);
+        const existingVectorSize = extractVectorSize(existingInfo);
+        if (existingVectorSize !== null && existingVectorSize !== vectorSize) {
+            throw new Error(
+                `Несовпадение размерности векторов коллекции "${qdrantCollection}": в Qdrant ${existingVectorSize}, получено ${vectorSize}`
+            );
+        }
 
-    return { created: false, recreated: false, vectorSize: existingVectorSize ?? vectorSize };
+        await ensureTextPayloadIndex().catch(() => {});
+        return { created: false, recreated: false, vectorSize: existingVectorSize ?? vectorSize };
+    } catch (err) {
+        if (err?.message?.startsWith('Несовпадение размерности')) {
+            throw err;
+        }
+        throw wrapQdrantError(err, qdrantUrl, `ensureCollection ${qdrantCollection}`);
+    }
 }
 
 /**
- * Загружает точки { id, vector, payload } в коллекцию Qdrant батчами.
+ * Загружает точки { id, vector, payload } в коллекцию Qdrant батчами через QdrantClient.upsert.
  */
 export async function upsertPoints(points, { batchSize = DEFAULT_UPSERT_BATCH_SIZE } = {}) {
     if (!Array.isArray(points) || points.length === 0) {
         return { upsertedCount: 0 };
     }
 
-    const { qdrantCollection } = getQdrantConfig();
-    const pointsPath = `/collections/${encodeURIComponent(qdrantCollection)}/points?wait=true`;
+    const { client, qdrantUrl, qdrantCollection } = getClient();
     const safeBatchSize = Math.max(1, Math.floor(Number(batchSize) || DEFAULT_UPSERT_BATCH_SIZE));
 
-    for (let offset = 0; offset < points.length; offset += safeBatchSize) {
-        const batch = points.slice(offset, offset + safeBatchSize).map((point) => ({
-            id: normalizePointId(point.id),
-            vector: point.vector,
-            payload: point.payload ?? {},
-        }));
+    try {
+        for (let offset = 0; offset < points.length; offset += safeBatchSize) {
+            const batch = points.slice(offset, offset + safeBatchSize).map((point) => ({
+                id: normalizePointId(point.id),
+                vector: point.vector,
+                payload: point.payload ?? {},
+            }));
 
-        await qdrantRequest(pointsPath, {
-            method: 'PUT',
-            body: { points: batch },
-        });
+            await client.upsert(qdrantCollection, {
+                wait: true,
+                points: batch,
+            });
+        }
+
+        return { upsertedCount: points.length };
+    } catch (err) {
+        throw wrapQdrantError(err, qdrantUrl, `upsert ${qdrantCollection}`);
     }
-
-    return { upsertedCount: points.length };
 }
 
 /**
- * Выполняет семантический поиск ближайших чанков в Qdrant.
+ * Выполняет семантический поиск ближайших чанков в Qdrant через QdrantClient.query (опционально с payload-фильтром).
  */
-export async function searchPoints(queryVector, { limit = 6, scoreThreshold = 0.35 } = {}) {
+export async function searchPoints(queryVector, { limit = 6, scoreThreshold = 0.35, filter = null } = {}) {
     if (!Array.isArray(queryVector) || queryVector.length === 0) {
         throw new Error('Вектор запроса для Qdrant не может быть пустым');
     }
 
-    const { qdrantCollection } = getQdrantConfig();
-    const searchPath = `/collections/${encodeURIComponent(qdrantCollection)}/points/search`;
+    const { client, qdrantUrl, qdrantCollection } = getClient();
 
-    const { data } = await qdrantRequest(searchPath, {
-        method: 'POST',
-        body: {
-            vector: queryVector,
+    try {
+        const params = {
+            query: queryVector,
             limit,
             score_threshold: scoreThreshold,
             with_payload: true,
-        },
-    });
+        };
+        if (filter && typeof filter === 'object') {
+            params.filter = filter;
+        }
 
-    const hits = Array.isArray(data?.result) ? data.result : [];
-    return hits.map((hit) => ({
-        id: hit.id,
-        score: hit.score,
-        payload: hit.payload ?? {},
-    }));
+        const result = await client.query(qdrantCollection, params);
+        const hits = Array.isArray(result?.points) ? result.points : [];
+
+        return hits.map((hit) => ({
+            id: hit.id,
+            score: hit.score,
+            payload: hit.payload ?? {},
+        }));
+    } catch (err) {
+        throw wrapQdrantError(err, qdrantUrl, `query ${qdrantCollection}`);
+    }
+}
+
+/**
+ * Извлекает точки коллекции по payload-фильтру через QdrantClient.scroll.
+ */
+export async function scrollPoints({ filter = null, limit = 50 } = {}) {
+    const { client, qdrantUrl, qdrantCollection } = getClient();
+
+    try {
+        const params = {
+            limit,
+            with_payload: true,
+            with_vector: false,
+        };
+        if (filter && typeof filter === 'object') {
+            params.filter = filter;
+        }
+
+        const result = await client.scroll(qdrantCollection, params);
+        const points = Array.isArray(result?.points) ? result.points : [];
+
+        return points.map((point) => ({
+            id: point.id,
+            score: null,
+            payload: point.payload ?? {},
+        }));
+    } catch (err) {
+        throw wrapQdrantError(err, qdrantUrl, `scroll ${qdrantCollection}`);
+    }
 }
 
 /**
  * Возвращает статистику коллекции Qdrant или { exists: false, pointsCount: 0 }.
  */
 export async function getCollectionStats() {
-    const { qdrantCollection } = getQdrantConfig();
-    const collectionPath = `/collections/${encodeURIComponent(qdrantCollection)}`;
+    const { client, qdrantUrl, qdrantCollection } = getClient();
 
-    const { status, data } = await qdrantRequest(collectionPath, {
-        method: 'GET',
-        allowNotFound: true,
-    });
-
-    if (status === 404) {
-        return { exists: false, pointsCount: 0 };
+    try {
+        const info = await client.getCollection(qdrantCollection);
+        return {
+            exists: true,
+            pointsCount: info?.points_count ?? 0,
+            status: info?.status ?? 'unknown',
+            vectorSize: extractVectorSize(info),
+        };
+    } catch (err) {
+        if (isNotFoundError(err)) {
+            return { exists: false, pointsCount: 0 };
+        }
+        throw wrapQdrantError(err, qdrantUrl, `getCollection ${qdrantCollection}`);
     }
-
-    const result = data?.result ?? {};
-    return {
-        exists: true,
-        pointsCount: result.points_count ?? 0,
-        status: result.status ?? 'unknown',
-        vectorSize: extractVectorSize(result),
-    };
 }
